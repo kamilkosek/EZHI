@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict, fields
 from datetime import timedelta
 import logging
 
@@ -11,7 +12,11 @@ from aiohttp import client_exceptions
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_IP_ADDRESS, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import device_registry as dr
@@ -35,6 +40,7 @@ from .const import (
     CONF_CLOUD_SCAN_INTERVAL,
     CONF_CLOUD_USERNAME,
     DEFAULT_CLOUD_SCAN_INTERVAL,
+    LIFETIME_SENSORS,
     MQTT_TRANSPORT,
     TRANSPORT_BLUETOOTH,
     TRANSPORT_LOCAL_MQTT,
@@ -52,6 +58,7 @@ from .cloud import (
     EzhiCloudError,
     poll_control_data,
 )
+from .counter_fill import adjustment_error
 from .entity import CLOUD_WRITE_TIMEOUT_S, mode_ignoring_local_writes
 
 _LOGGER = logging.getLogger(__name__)
@@ -516,6 +523,114 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             })
         )
 
+    # Acknowledge a pending protection alarm without opening the vendor app.
+    # Writes real hardware (a latched flag), so it goes through the control
+    # transport -- the local MQTT path was the one measured answering code 200
+    # to `set clearAlarm` (2026-08/10 broker, clearAlarm identifier 2026-10-15).
+    async def clear_alarm_service(call):
+        entry_data = _resolve_entry_data(hass, call)
+        cloud_coordinator = entry_data.get(CLOUD_COORDINATOR)
+        clear = getattr(getattr(cloud_coordinator, "api", None),
+                        "async_clear_alarm", None)
+        if clear is None:
+            raise HomeAssistantError(
+                "clear_alarm needs the control layer, which this device has "
+                "none of -- configure vendor credentials, or select the local "
+                "MQTT transport"
+            )
+        known = {f.name for f in fields(ReturnAlarmData)}
+        code = call.data.get("alarm_code")
+        if code is not None:
+            # An explicit code is cleared whether or not the last poll shows it
+            # pending: the caller may know it is latched before the 60 s alarm
+            # poll catches it, and clearing one that is not latched is a no-op
+            # the device still answers SUCCESS to (measured 2026-10-15).
+            if code not in known:
+                raise HomeAssistantError(
+                    f"unknown alarm code {code!r} -- known codes are "
+                    f"{', '.join(sorted(known))}"
+                )
+            codes = [code]
+        else:
+            # "All pending": whatever the local getAlarm poll currently reports
+            # as "1". This reads the base coordinator's data (the local HTTP
+            # getAlarm), not the control layer's -- so on a local_mqtt/BLE
+            # install (device on the LAN) it is populated regardless of
+            # transport. None means the local API has not answered yet, which is
+            # "unknown", not "none": clearing nothing then is honest, guessing
+            # "none pending" would not be.
+            alarm_data = entry_data["COORDINATOR"].alarm_data
+            if alarm_data is None:
+                raise HomeAssistantError(
+                    "cannot tell which alarms are pending -- the local getAlarm "
+                    "poll has not answered yet. Pass alarm_code to clear a "
+                    "specific one"
+                )
+            codes = sorted(c for c, v in asdict(alarm_data).items() if v == "1")
+            if not codes:
+                raise HomeAssistantError(
+                    "no alarms are currently pending -- pass alarm_code to "
+                    "clear a specific one anyway"
+                )
+        failures = []
+        for code in codes:
+            try:
+                async with asyncio.timeout(CLOUD_WRITE_TIMEOUT_S):
+                    await clear(code)
+            except TimeoutError:
+                failures.append(f"{code}: the inverter did not answer in "
+                                f"{CLOUD_WRITE_TIMEOUT_S} s")
+            except EzhiCloudError as err:
+                # Covers every transport: EzhiBleError and EzhiMqttError both
+                # subclass EzhiCloudError.
+                failures.append(f"{code}: {err}")
+        if failures:
+            raise HomeAssistantError(
+                "clearing failed for " + "; ".join(failures)
+            )
+        # A 200 says the command was parsed, not that the flag dropped -- the
+        # next poll is what shows whether it actually cleared.
+        await cloud_coordinator.async_request_refresh()
+
+    if not hass.services.has_service(DOMAIN, "clear_alarm"):
+        hass.services.async_register(
+            DOMAIN, "clear_alarm", clear_alarm_service,
+            schema=vol.Schema({
+                vol.Optional("device_id"): cv.string,
+                vol.Optional("alarm_code"): cv.string,
+            })
+        )
+
+    # A one-off correction of a lifetime counter's own value, for energy the
+    # device never counted (frozen counters 2026-11-14 until the fill in
+    # v1.5.0). Only the entity's state moves; the long-term statistics book
+    # the step as energy, so a caller who wants it out of the energy
+    # dashboard adjusts the statistics for the same hour too.
+    async def adjust_lifetime_counter_service(call):
+        entity_id = call.data["entity_id"]
+        delta = call.data["delta_kwh"]
+        if (error := adjustment_error(delta)) is not None:
+            raise ServiceValidationError(error)
+        for entry_data in hass.data[DOMAIN].values():
+            for sensor in entry_data.get(LIFETIME_SENSORS, ()):
+                if sensor.entity_id == entity_id:
+                    sensor.adjust(delta)
+                    return
+        raise ServiceValidationError(
+            f"{entity_id} is not a battery charge/discharge counter of a "
+            "loaded APsystems EZHI entry -- the other lifetime counters take "
+            "the device's value as is on the next poll"
+        )
+
+    if not hass.services.has_service(DOMAIN, "adjust_lifetime_counter"):
+        hass.services.async_register(
+            DOMAIN, "adjust_lifetime_counter", adjust_lifetime_counter_service,
+            schema=vol.Schema({
+                vol.Required("entity_id"): cv.entity_id,
+                vol.Required("delta_kwh"): vol.Coerce(float),
+            })
+        )
+
     return True
 
 
@@ -558,7 +673,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # so they have to go when the last entry does. Leaving them behind gave
         # a KeyError from a handler holding a dead entry_id.
         if not hass.data[DOMAIN]:
-            for service in ("set_power", "set_high_power_mode", "ble_raw_get"):
+            for service in ("set_power", "set_high_power_mode", "ble_raw_get",
+                            "clear_alarm", "adjust_lifetime_counter"):
                 hass.services.async_remove(DOMAIN, service)
 
     return unload_ok

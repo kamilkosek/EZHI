@@ -498,6 +498,22 @@ class EzhiMqttApi:
             powerLimit=HIGH_POWER_LIMIT if enable else STANDARD_POWER_LIMIT
         )
 
+    async def async_clear_alarm(self, code: str) -> None:
+        """Acknowledge one pending alarm over the local set channel.
+
+        `set clearAlarm {<code>: "1"}` -- the same setParam envelope every other
+        write uses, with the identifier `clearAlarm`. `code` is the getAlarm/si
+        field name (e.g. "VRP"), the same token the alarm entities use.
+
+        Verified live 2026-10-15: the device answers code 200 SUCCESS to this
+        identifier on /properties/EZHI/<S>/set, data {} (no echo, unlike
+        systemMode). No alarm was active at the time, so what is proven is that
+        the channel accepts and acknowledges the command -- _request treats any
+        non-200 as the reject, and a 200 means parsed, not that a latched alarm
+        was cleared.
+        """
+        await self._set("clearAlarm", {code: "1"})
+
     async def async_set_soc_limit(
         self, soc_min: int | None = None, soc_max: int | None = None
     ) -> None:

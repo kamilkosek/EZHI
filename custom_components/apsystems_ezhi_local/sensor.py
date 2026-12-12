@@ -1,6 +1,9 @@
 """Sensor platform for APsystems EZHI local API integration."""
 from __future__ import annotations
 
+import logging
+import time
+
 import voluptuous as vol
 
 from homeassistant import config_entries
@@ -12,11 +15,13 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import CONF_IP_ADDRESS, CONF_NAME, EntityCategory, SIGNAL_STRENGTH_DECIBELS_MILLIWATT, UnitOfEnergy, UnitOfPower, PERCENTAGE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import DiscoveryInfoType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers import restore_state
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoredExtraData, RestoreEntity
 
 from . import ApSystemsDataCoordinator
@@ -32,6 +37,7 @@ from .const import (
     BLE_LINK,
     CLOUD_COORDINATOR,
     DOMAIN,
+    LIFETIME_SENSORS,
     TRANSPORT_BLUETOOTH,
     TRANSPORT_CLOUD,
     TRANSPORT_LOCAL_MQTT,
@@ -53,8 +59,11 @@ from .device_fields import (
     extra_value,
     info_value,
 )
+from .counter_fill import MAX_GAP_S, CounterFill
 from .entity import EzhiCloudEntity
 from .api import ReturnDeviceInfo
+
+_LOGGER = logging.getLogger(__name__)
 
 # What the vendor cloud is still doing on each transport -- an attribute on the
 # transport sensor, so a user debugging "why did that write not land" can see
@@ -211,6 +220,11 @@ async def async_setup_entry(
         ),
     ]
 
+    # Only the filled battery counters: a correction on the others would be
+    # overwritten by the next poll, which takes the device's value as is.
+    config[LIFETIME_SENSORS] = [
+        s for s in sensors
+        if isinstance(s, LifetimeEnergySensor) and s._fill_sign is not None]
     add_entities(sensors)
 
     cloud_coordinator = config.get(CLOUD_COORDINATOR)
@@ -561,24 +575,25 @@ class BaseSensor(CoordinatorEntity, SensorEntity):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
-        info = DeviceInfo(
+        # Collected first, passed in one go: setting items on a DeviceInfo
+        # stops working in Home Assistant 2027.12.
+        dynamic = {}
+        if self.coordinator.device_info is not None:
+            dev = self.coordinator.device_info
+            if dev.devVer:
+                dynamic["sw_version"] = dev.devVer
+            if dev.deviceId:
+                dynamic["serial_number"] = dev.deviceId
+            if dev.ip:
+                dynamic["configuration_url"] = f"http://{dev.ip}/getDeviceInfo"
+
+        return DeviceInfo(
             identifiers={(DOMAIN, self._device_name)},
             name=self._device_name,
             manufacturer="APsystems",
             model="EZHI",
+            **dynamic,
         )
-        
-        # Add dynamic info from coordinator if available
-        if self.coordinator.device_info is not None:
-            dev = self.coordinator.device_info
-            if dev.devVer:
-                info["sw_version"] = dev.devVer
-            if dev.deviceId:
-                info["serial_number"] = dev.deviceId
-            if dev.ip:
-                info["configuration_url"] = f"http://{dev.ip}/getDeviceInfo"
-        
-        return info
 
 
 # NEW: Battery Status Sensor
@@ -723,18 +738,29 @@ class LifetimeEnergySensor(BaseSensor, RestoreEntity):
     value for days) must still guard the first poll after the restart. Seen
     2026-10-16: batCTE unknown for three days, HA restarted during the
     device's minute of zeros, and the 0 got through -- HA booked -988 kWh.
+
+    The battery counters set _fill_sign and count on from batP while the
+    device's counter is frozen (counter_fill.py). _last then runs ahead of the
+    device by everything filled, so the device's own high is kept apart, in
+    the CounterFill, and is what lifetime_counter judges a reading against.
     """
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_state_class = SensorStateClass.TOTAL
     _key: str
     _last: float | None = None
+    # +1 charge, -1 discharge (batP > 0 charges); None = no filling.
+    _fill_sign: int | None = None
+    _fill_factor: float = 1.0
+    _fill: CounterFill | None = None
+    _fed: object = None  # the coordinator data last fed to the fill
 
     async def async_added_to_hass(self) -> None:
         """Restore the last accepted counter value."""
         await super().async_added_to_hass()
         extra = await self.async_get_last_extra_data()
-        last = extra.as_dict().get("last") if extra else None
+        data = extra.as_dict() if extra else {}
+        last = data.get("last")
         # An install that predates the restore data: fall back to the state,
         # through the ceiling -- a pre-ceiling install may have stored a
         # corrupt value (issue #14 read 5.1e12) that must not become the high.
@@ -742,21 +768,112 @@ class LifetimeEnergySensor(BaseSensor, RestoreEntity):
             last = lifetime_counter(old.state, None)
         if last is not None:
             self._last = float(last)
+        if self._fill_sign is not None:
+            # An install that predates the fill has no dev: _last is then the
+            # device's high (nothing was filled yet). A step longer than three
+            # output polls is a gap, not a poll -- the interval is the user's.
+            interval = self.coordinator.update_interval
+            max_gap = MAX_GAP_S if interval is None else max(
+                MAX_GAP_S, 3 * interval.total_seconds())
+            self._fill = CounterFill.from_dict(
+                self._fill_sign, self._fill_factor, data, last=self._last,
+                max_gap_s=max_gap)
 
     @property
     def extra_restore_state_data(self) -> ExtraStoredData:
         """Keep _last, also while the state itself is unknown."""
-        return RestoredExtraData({"last": self._last})
+        data = {"last": self._last}
+        if self._fill is not None:
+            data.update(self._fill.to_dict())
+        return RestoredExtraData(data)
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        """What the device itself shows, and how much was filled from batP.
+
+        filling is what the freeze watchdog reads: the state keeps rising
+        while the device stands, so the state alone no longer shows a freeze.
+        """
+        if self._fill is None:
+            return None
+        return {
+            "device_kwh": self._fill.dev,
+            "filled_kwh": round(self._fill.filled_kwh, 4),
+            "filling": self._fill.filling,
+        }
+
+    @callback
+    def adjust(self, delta_kwh: float) -> float:
+        """Add a one-off correction (adjust_lifetime_counter); returns the new value."""
+        if self._last is None:
+            raise ServiceValidationError(
+                f"{self.entity_id} has no counter value yet -- nothing to adjust")
+        self._last += delta_kwh
+        self._state = self._last
+        _LOGGER.warning("adjust_lifetime_counter %s %+.4f -> %.4f",
+                        self.entity_id, delta_kwh, self._last)
+        self.async_write_ha_state()
+        self._dump_restore_state()
+        return self._last
+
+    def _dump_restore_state(self) -> None:
+        """Save the restore data now, not at HA's next 15-min dump.
+
+        Filled and adjusted energy lives only there (the device does not know
+        it): a hard restart before the next dump would drop the counter below
+        its recorded state, and the statistics would book that as negative
+        energy.
+        """
+        self.hass.async_create_task(
+            restore_state.async_get(self.hass).async_dump_states())
 
     @callback
     def _handle_coordinator_update(self):
         """Handle updated data from the coordinator."""
         if self.coordinator.data is not None:
-            self._state = lifetime_counter(
-                getattr(self.coordinator.data, self._key), self._last)
-            if self._state is not None:
-                self._last = self._state
+            if self._fill is None:
+                self._state = lifetime_counter(
+                    getattr(self.coordinator.data, self._key), self._last)
+                if self._state is not None:
+                    self._last = self._state
+            else:
+                self._update_filled()
         self.async_write_ha_state()
+
+    def _update_filled(self) -> None:
+        data = self.coordinator.data
+        # The same object is no new poll: a failed refresh keeps the old data
+        # and the alarm timer notifies with it too. Feeding it again would
+        # integrate the last batP across an outage.
+        if data is self._fed:
+            return
+        self._fed = data
+        fill = self._fill
+        filled_before = fill.filled_kwh
+        dev_before = fill.dev
+        rejected_before = fill.power_rejected
+        raw = getattr(data, self._key)
+        # Wall clock, not monotonic: the restored last poll must compare with
+        # the first one after a restart.
+        self._last = fill.step(self._last, time.time(), raw, data.batP)
+        if fill.jumped:
+            _LOGGER.warning(
+                "%s: device counter jumped to %s -- re-anchored without "
+                "counting it (firmware upgrade, minute of zeros or a restored "
+                "baseline)", self.entity_id, raw)
+        if fill.rolled_back:
+            _LOGGER.warning(
+                "%s: device counter fell back from %s to %s -- counting on from "
+                "there (a thaw after a freeze)", self.entity_id, dev_before, raw)
+        if fill.power_rejected and not rejected_before:
+            _LOGGER.warning("%s: implausible batP %s W ignored",
+                            self.entity_id, data.batP)
+        if fill.filled_kwh > filled_before:
+            _LOGGER.info("filled %.3f kWh (%s)",
+                         fill.filled_kwh - filled_before, self.entity_id)
+            self._dump_restore_state()
+        # 0.1 Wh, the device's own resolution; the sum carries float dust.
+        self._state = None if self._last is None else round(self._last, 4)
 
 
 class PhotovoltaicEnergySensor(LifetimeEnergySensor):
@@ -764,14 +881,20 @@ class PhotovoltaicEnergySensor(LifetimeEnergySensor):
     _key = "pvTE"
 
 
+# The factors scale the batP integral to each counter's own calibration,
+# measured against the counters on 2026-11-13 (charge 1.001, discharge 1.079).
 class BatteryChargeEnergySensor(LifetimeEnergySensor):
     """Representation of a battery total charge energy sensor."""
     _key = "batCTE"
+    _fill_sign = 1
+    _fill_factor = 1.001
 
 
 class BatteryDischargeEnergySensor(LifetimeEnergySensor):
     """Representation of a battery total discharge energy sensor."""
     _key = "batDTE"
+    _fill_sign = -1
+    _fill_factor = 1.079
 
 
 class BatteryCapacitySensor(BaseSensor):

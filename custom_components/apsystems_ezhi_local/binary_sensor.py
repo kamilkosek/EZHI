@@ -376,21 +376,22 @@ class EZHIAlarmBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
-        info = DeviceInfo(
+        # Collected first, passed in one go: setting items on a DeviceInfo
+        # stops working in Home Assistant 2027.12.
+        dynamic = {}
+        if self.coordinator.device_info is not None:
+            dev = self.coordinator.device_info
+            if dev.devVer:
+                dynamic["sw_version"] = dev.devVer
+            if dev.deviceId:
+                dynamic["serial_number"] = dev.deviceId
+            if dev.ip:
+                dynamic["configuration_url"] = f"http://{dev.ip}/getDeviceInfo"
+
+        return DeviceInfo(
             identifiers={(DOMAIN, self._device_name)},
             name=self._device_name,
             manufacturer="APsystems",
             model="EZHI",
+            **dynamic,
         )
-        
-        # Add dynamic info from coordinator if available
-        if self.coordinator.device_info is not None:
-            dev = self.coordinator.device_info
-            if dev.devVer:
-                info["sw_version"] = dev.devVer
-            if dev.deviceId:
-                info["serial_number"] = dev.deviceId
-            if dev.ip:
-                info["configuration_url"] = f"http://{dev.ip}/getDeviceInfo"
-        
-        return info

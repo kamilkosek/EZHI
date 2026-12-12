@@ -354,6 +354,7 @@ Hersteller-App weiterläuft.
 | Backup Power (EPS) | `switch` | Schließt ECO aus — eines einzuschalten löscht das andere in einem Schreibvorgang. |
 | ECO Mode | `switch` | Die Gegenpolitik zu EPS für dieselbe Ausgangsstufe: EPS hält den Off-Grid-Ausgang scharf, ECO lässt ihn nach einer Stunde ohne Last fallen. |
 | Smart Linking | `switch` | Der `thirdLink`-Hauptschalter, an dem ein Smart Meter hängt. Verweigert im Modus Local. |
+| Stay On | `switch` | Hält den Wechselrichter bei niedrigem Akkustand an. Auf der Leitung invertiert (`stayOn: "0"` = an). Verweigert bei SOC-Minimum unter 10 %, wie in der App. |
 | SOC Minimum / Maximum | `number` | Prozent. |
 | Discharge Protection | `number` | Verweigert unterhalb *SOC-Minimum + 2 %* — dieselbe Regel wie in der App. |
 | Preset Output Power | `number` | Watt. |
@@ -374,6 +375,25 @@ geschehen zu lassen.
 
 → **[docs/local-control.md](docs/local-control.md#smart-linking-thirdlink-in-full)**
 für die drei Werte des Feldes (es ist kein Boolean) und was noch ungetestet ist.
+
+### Stay on (`stayOn`)
+
+Das „Stay on" der Hersteller-App: Der Wechselrichter bleibt bei niedrigem
+Akkustand an, statt abzuschalten. Wichtig, wenn der Akku nachts geladen wird.
+
+**Der Rohwert ist invertiert.** `stayOn: "0"` heißt *eingeschaltet*, so liest
+und schreibt es auch die App. Das Attribut `stayOn` am Sensor Control Transport
+zeigt den Rohwert, der Schalter die Bedeutung.
+
+**Einschalten verlangt ein SOC-Minimum von mindestens 10 %**, dieselbe Regel wie
+in der App. Ausschalten geht immer.
+
+Gemeldet wurde, dass sich Stay on nach einigen Moduswechseln von selbst
+ausschaltet ([#22](https://github.com/kamilkosek/EZHI/issues/22)); die Ursache
+ist unbekannt. Die Integration schreibt `stayOn` nur über diesen Schalter;
+Moduswechsel und SOC-Änderungen lassen es weg. Geht die Einstellung bei dir
+trotzdem verloren, kann eine Automation den Schalter nach einem Moduswechsel
+wieder einschalten.
 
 ### High-Power-Modus
 

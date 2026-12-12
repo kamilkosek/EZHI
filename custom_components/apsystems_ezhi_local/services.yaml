@@ -65,6 +65,36 @@ set_high_power_mode:
       selector:
         boolean:
 
+clear_alarm:
+  name: Clear alarm
+  description: >-
+    Acknowledge a pending EZHI protection alarm without opening the APsystems
+    app, over whichever local control transport is active. Give an alarm code to
+    clear that one, or leave it empty to clear every alarm the device currently
+    reports as pending. Clearing acknowledges a latched flag; it does not fix
+    the underlying condition, and the inverter answers SUCCESS even for a code
+    that is not currently latched, so success here means "accepted", not
+    "cleared" — the alarm sensors show whether a flag actually dropped.
+  fields:
+    device_id:
+      name: Device
+      description: >-
+        Which inverter. Optional when only one is set up; required when several
+        are, because this call writes hardware and will not pick one for you.
+      required: false
+      selector:
+        device:
+          integration: apsystems_ezhi_local
+    alarm_code:
+      name: Alarm code
+      description: >-
+        The getAlarm code to clear, e.g. VRP, BCC, ACA, SBS. Leave empty to
+        clear every alarm currently reported as pending.
+      required: false
+      example: VRP
+      selector:
+        text:
+
 ble_raw_get:
   name: BLE raw get (diagnostic)
   description: >-
@@ -93,3 +123,36 @@ ble_raw_get:
       example: outputData
       selector:
         text:
+
+adjust_lifetime_counter:
+  name: Adjust lifetime counter
+  description: >-
+    Add a one-off correction to the battery total charge or discharge energy,
+    for energy the inverter never counted (its counters can freeze for a day).
+    The other lifetime counters take the device's value as is and are refused.
+    Only the entity's state moves, at once. The long-term statistics book the
+    step as energy in the current hour — to keep it out of the energy
+    dashboard, adjust the statistics for that hour as well. At most ±100 kWh
+    per call.
+  fields:
+    entity_id:
+      name: Counter
+      description: Battery total charge or discharge energy of this integration.
+      required: true
+      selector:
+        entity:
+          integration: apsystems_ezhi_local
+          domain: sensor
+          device_class: energy
+    delta_kwh:
+      name: Correction
+      description: kWh to add; negative subtracts.
+      required: true
+      example: 27.3
+      selector:
+        number:
+          min: -100
+          max: 100
+          step: 0.001
+          unit_of_measurement: kWh
+          mode: box

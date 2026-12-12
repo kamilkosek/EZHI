@@ -16,7 +16,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .cloud import EzhiCloudError, control_config, is_running, wire_str
+from .cloud import (
+    STAY_ON_MIN_SOC,
+    EzhiCloudError,
+    control_config,
+    is_running,
+    is_stay_on,
+    stay_on_wire,
+    wire_str,
+)
 from .const import (
     CLOUD_COORDINATOR,
     DOMAIN,
@@ -43,6 +51,7 @@ async def async_setup_entry(
         EzhiCloudBackupPowerSwitch(cloud_coordinator, config[CONF_NAME]),
         EzhiCloudEcoSwitch(cloud_coordinator, config[CONF_NAME]),
         EzhiCloudThirdLinkSwitch(cloud_coordinator, config[CONF_NAME]),
+        EzhiCloudStayOnSwitch(cloud_coordinator, config[CONF_NAME]),
     ])
 
 
@@ -304,4 +313,63 @@ class EzhiCloudThirdLinkSwitch(_EzhiCloudSystemModeSwitch):
                 thirdLink="1" if on else "0"
             ),
             "smart linking",
+        )
+
+
+class EzhiCloudStayOnSwitch(_EzhiCloudSystemModeSwitch):
+    """stayOn -- the vendor app's "Stay on" switch.
+
+    It keeps the inverter running at low battery instead of letting it shut
+    down, which matters to anyone who charges the battery at night.
+
+    The wire value is inverted, like onOff: ``"0"`` means Stay on is enabled,
+    ``"1"`` that it is disabled. Both directions live in cloud.py
+    (is_stay_on / stay_on_wire) beside a test, because this file has no HA test
+    harness. The vendor app reads and writes it the same way.
+
+    Why it is here (issue #22): Stay on was reported to turn itself off after
+    a few mode changes, cause unknown. This switch is now the only way this
+    integration writes stayOn: other systemMode writes no longer carry it
+    forward (see SYSTEM_MODE_SETTABLE_KEYS in cloud.py). It also makes the
+    setting visible and lets an automation turn it back on after a mode change.
+
+    Turning it on is refused while the minimum SOC is below STAY_ON_MIN_SOC, as
+    the vendor app does; see cloud._check_stay_on_soc. Turning it off is never
+    refused.
+
+    Measured 2026-12-12 over local MQTT on one inverter: off and back on, each
+    read back from the device ("1", then "0"); minimum SOC, mode, backup power
+    and Smart Linking did not move. Not measured: what the inverter does at low
+    battery with it off, and the write over the cloud or Bluetooth.
+    """
+
+    _attr_icon = "mdi:battery-lock"
+    _key = "stayOn"
+
+    def __init__(self, coordinator, device_name: str):
+        super().__init__(coordinator, device_name, "stay_on", "Stay On")
+
+    @property
+    def is_on(self) -> bool | None:
+        # Not the base class's `== "1"`: for this field "1" means off.
+        return is_stay_on(control_config(self.coordinator.data).get(self._key))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        raw = control_config(self.coordinator.data).get(self._key)
+        return {
+            "raw_value": wire_str(raw) if raw is not None else "unknown",
+            "value_meaning": "inverted: 0 = Stay on enabled, 1 = disabled",
+            "requires_min_soc": (
+                f"Can only be turned on while the minimum SOC is at least "
+                f"{STAY_ON_MIN_SOC}%, as in the vendor app"
+            ),
+        }
+
+    async def _async_write(self, on: bool) -> None:
+        await self._async_guarded(
+            lambda: self.coordinator.api.async_set_system_mode(
+                stayOn=stay_on_wire(on)
+            ),
+            "Stay on",
         )

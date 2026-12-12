@@ -1,7 +1,80 @@
 # Changelog
 
-### Unreleased
+### v1.6.0
 
+- **New:** a **Stay On** switch for `stayOn`, the vendor app's setting that
+  keeps the inverter running at low battery instead of letting it shut down
+  (#22). The field is inverted on the wire, like `onOff`: `"0"` means enabled.
+  Turning it on is refused while the minimum SOC is below 10 %, the same rule
+  the app applies; turning it off is never refused. Tested on one
+  inverter over local MQTT: off and back on, each read back from the
+  device as `"1"` and `"0"`, with minimum SOC, mode, backup power and Smart
+  Linking unchanged. What the inverter does at low battery with the setting
+  off was not tested.
+- **Changed:** mode switches and SOC edits no longer carry `stayOn` forward.
+  Until now every such write re-sent the value just read; now only the Stay On
+  switch writes it, so this integration cannot be what resets the setting.
+  The write merges on the device side, and the vendor app itself leaves
+  `stayOn` out in several modes, so nothing else changes.
+- **Not a full fix for #22:** the report there is that Stay on turns itself
+  off after a few mode changes, and the cause is not found. The switch makes
+  the setting visible and lets an automation turn it back on after a mode
+  change.
+- **Fixed:** the state of charge no longer drops to 0 % for a moment when the
+  inverter reconnects. Until it has read the battery it reports 0 for state of
+  charge, state of health and both temperatures: 24 times in three weeks on
+  one inverter, 1 to 30 seconds each, six of them in the middle of operation.
+  Those values are now unknown while the state of health reads 0. A battery
+  that really is empty still reads 0 %.
+- **Fixed:** the device details (firmware version, serial number, link) are set
+  the way Home Assistant 2027.12 will require. The deprecation warnings at
+  startup are gone.
+
+### v1.5.0
+
+- **Fixed:** the battery charge and discharge counters keep counting when the
+  inverter's own counters freeze. On some days the device reports batCTE flat
+  for a whole day while battery power shows kilowatts going in, and the next
+  day it falls back to an older stand -- the day's energy never reached the
+  state, the recorder or the energy dashboard. The integration now compares
+  the counter with the battery power per device report (the device refreshes
+  its counters only every ~5 min) in blocks of six reports; when the counter
+  moved by less than 40 % of what the power says flowed, the block is filled
+  from the power integral (scaled 1.001 for charge, 1.079 for discharge, the
+  counters' own calibration). Normal days are left alone: on the recorded
+  history of five days, normal days were filled 0 % and every day stayed
+  within 5 % of the power integral. A thaw back to an older stand is
+  re-anchored, logged as a warning and counted on from there; a single rise
+  above 0.5 kWh (the
+  minute of zeros after a firmware upgrade, a restored baseline) is
+  re-anchored without counting and logged as a warning -- unless polls were
+  missing before it (outage, restart): then the catch-up the device counted
+  meanwhile is kept, up to what 2.5 kW could have moved in that time. A
+  battery power beyond 3750 W is taken as a corrupt reading and ignored
+  (logged once). Filled energy is written to the restore data at once, so a
+  hard restart does not take it back. Both counters carry
+  new attributes: `device_kwh` (what the device itself shows), `filled_kwh`
+  (everything filled since) and `filling` (the last block was filled) -- a
+  freeze watchdog that reads the state alone no longer sees a freeze.
+- **Added:** an `adjust_lifetime_counter` service for one-off corrections of
+  the battery charge or discharge counter, e.g. to book energy a frozen counter
+  missed before this release. It moves the entity's state only, by at most
+  ±100 kWh per call, and logs the step as a warning. The long-term statistics book the step
+  as energy in that hour; adjust them for the same hour to keep it out of the
+  energy dashboard.
+
+### v1.4.0
+
+- **Added:** a `clear_alarm` service that acknowledges a pending protection
+  alarm without opening the APsystems app. Give an alarm code (`VRP`, `BCC`,
+  `ACA`, …) to clear that one, or call it with no code to clear every alarm the
+  inverter currently reports as pending. It goes over whichever local control
+  transport is active, so a cloud account is not needed on a redirected
+  inverter. Verified live over local MQTT — the device answers `set clearAlarm`
+  with code 200; as everywhere on this hardware a success means the command was
+  accepted, not that the underlying condition is fixed, so the alarm sensors are
+  what show whether a flag actually dropped. Clearing a code that is not latched
+  is a harmless no-op the device still acknowledges.
 - **Fixed:** a lifetime energy counter could still book a huge negative step
   after a Home Assistant restart. The guard against the inverter's minute of
   zeros keeps the counter's high in memory only, so the first poll after a
@@ -10,6 +83,12 @@
   (seen as -988 kWh on battery charge). The high is now kept as restore data
   and survives restarts -- also while the counter itself is unknown, which is
   exactly when the inverter is sending garbage and a restart is likeliest.
+- **Fixed:** the power-limit ceiling guard now also checks the **daily**
+  `outputPowerStrategy`, not just the weekly schedule — lowering the output
+  ceiling below a scheduled entry is refused on either one. The daily entries
+  were empty on every captured config, so the container shape is handled
+  defensively (a bare encoded string or a `{"strategy": […]}` block); the
+  trailing-watt encoding is the same as the weekly schedule's.
 
 ### v1.3.0
 

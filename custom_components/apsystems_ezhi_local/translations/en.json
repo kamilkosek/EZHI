@@ -74,5 +74,21 @@
         "local_mqtt": "Local MQTT broker (needs the device pointed at it; a bridging broker keeps the vendor app working -- see the docs)"
       }
     }
+  },
+  "services": {
+    "adjust_lifetime_counter": {
+      "name": "Adjust lifetime counter",
+      "description": "Add a one-off correction to the battery total charge or discharge energy, for energy the inverter never counted. Only the entity's state moves; the long-term statistics book the step in the current hour. At most ±100 kWh per call.",
+      "fields": {
+        "entity_id": {
+          "name": "Counter",
+          "description": "Battery total charge or discharge energy of this integration."
+        },
+        "delta_kwh": {
+          "name": "Correction",
+          "description": "kWh to add; negative subtracts."
+        }
+      }
+    }
   }
 }

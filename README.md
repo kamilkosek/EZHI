@@ -370,6 +370,7 @@ the device once.
 | Backup Power (EPS) | `switch` | Mutually exclusive with ECO — enabling one clears the other in a single write. |
 | ECO Mode | `switch` | The opposite policy to EPS for the same output stage, which is why the firmware treats them as exclusive: EPS keeps the off-grid output armed, ECO drops it after an hour with no load. Recovery is via the AC output switch. An A/B here measured ~17 W of standby either way — but see below. |
 | Smart Linking | `switch` | The `thirdLink` master switch a smart meter hangs off — see below. Refused while the inverter is in Local mode, because turning it on moves the device to Balcony and would silently disable the local power setpoint. |
+| Stay On | `switch` | Keeps the inverter running at low battery. Inverted on the wire (`stayOn: "0"` = on). Refused while the minimum SOC is below 10 %, as in the app — see below. |
 | SOC Minimum / Maximum | `number` | Percent. |
 | Discharge Protection | `number` | Refused below *SOC minimum + 2 %*, the same rule the app enforces. |
 | Preset Output Power | `number` | Watts. |
@@ -389,6 +390,24 @@ obeyed — so the switch refuses rather than letting that happen quietly.
 
 → **[docs/local-control.md](docs/local-control.md#smart-linking-thirdlink-in-full)**
 for the field's three values (it is not a boolean) and what is still untested.
+
+### Stay on (`stayOn`)
+
+The vendor app's "Stay on": the inverter keeps running at low battery instead
+of shutting down, which matters if the battery is charged at night.
+
+**The raw value is inverted.** `stayOn: "0"` means *enabled* — the vendor app
+reads and writes it that way. The `stayOn` attribute of the Control Transport
+sensor shows the raw value; the switch shows the meaning.
+
+**Turning it on needs a minimum SOC of at least 10 %**, the same rule the app
+enforces. Turning it off is always allowed.
+
+Stay on has been reported to turn itself off after a few mode changes
+([#22](https://github.com/kamilkosek/EZHI/issues/22)); the cause is not known.
+This integration writes `stayOn` only from this switch; mode changes and SOC
+edits leave it out. If the setting still gets lost for you, an automation can
+turn the switch back on after a mode change.
 
 ### High power mode
 

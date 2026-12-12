@@ -486,6 +486,19 @@ class EzhiBleApi:
             powerLimit=HIGH_POWER_LIMIT if enable else STANDARD_POWER_LIMIT
         )
 
+    async def async_clear_alarm(self, code: str) -> None:
+        """Acknowledge one pending alarm over Bluetooth.
+
+        Same envelope as every other BLE write: set clearAlarm {<code>: "1"}.
+        Present for surface parity with the cloud and MQTT transports -- the
+        entities and the service call coordinator.api.async_clear_alarm
+        regardless of which one is active. Not independently verified over BLE;
+        the local MQTT path is the one measured (2026-10-15), and this inherits
+        the shared "200 means parsed, not cleared" caveat as well as BLE's
+        radio-window reality.
+        """
+        await self._send(ble_protocol.cmd_clear_alarm(self._device_id, code))
+
     async def async_set_soc_limit(
         self, soc_min: int | None = None, soc_max: int | None = None
     ) -> None:

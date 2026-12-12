@@ -141,3 +141,18 @@ def cmd_set_on_off(device_id: str, on: bool, msg_id: str = "35") -> dict:
     return {"id": msg_id, "deviceId": device_id, "type": "property",
             "method": "set", "identifier": "onOff",
             "params": {"status": "0" if on else "1"}}
+
+
+def cmd_clear_alarm(device_id: str, code: str, msg_id: str = "40") -> dict:
+    """Acknowledge one pending alarm by its getAlarm field name (e.g. "VRP").
+
+    Same envelope as every other write -- the identifier is `clearAlarm`, the
+    params are {<code>: "1"}, matching the setParam form the vendor app's
+    clearAlarmInfo uses (reconstructed from the app bundle 2026-10-14). The live
+    acknowledgement was measured over the local MQTT set channel, not this one
+    (2026-10-15); the frame here is the same shape, reproduced for transport
+    parity but not independently verified over BLE.
+    """
+    return {"id": msg_id, "deviceId": device_id, "type": "property",
+            "method": "set", "identifier": "clearAlarm",
+            "params": {code: "1"}}

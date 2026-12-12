@@ -440,8 +440,8 @@ def test_build_params_normalises_bool_to_wire_string():
 
 def test_build_params_carries_optional_fields_when_present():
     """dischargeProtection (a real battery deep-discharge floor, live value
-    seen: 12%), stayOn, governmentLevies and area are carried forward when
-    the config has them. Merge-vs-replace is unresolved for this endpoint --
+    seen: 12%), governmentLevies and area are carried forward when the config
+    has them. stayOn is not, since #22 -- see the next test. Merge-vs-replace is unresolved for this endpoint --
     carrying these is harmless if the cloud merges and essential if it
     replaces."""
     config = {**CONFIG, "dischargeProtection": "12", "stayOn": "0",
@@ -450,9 +450,20 @@ def test_build_params_carries_optional_fields_when_present():
     params = cloud.build_system_mode_params(config, systemMode="4")
 
     assert params["dischargeProtection"] == "12"
-    assert params["stayOn"] == "0"
     assert params["governmentLevies"] == "1"
     assert params["area"] == "DE"
+
+
+def test_build_params_does_not_carry_stay_on_forward():
+    """#22: Stay on turns itself off after mode changes. A mode switch from
+    here must not put stayOn on the wire at all, so this integration cannot be
+    the writer that resets it -- not from a stale value, not on a firmware that
+    treats any stayOn write differently."""
+    config = {**CONFIG, "stayOn": "0"}
+
+    params = cloud.build_system_mode_params(config, systemMode="4")
+
+    assert "stayOn" not in params
 
 
 def test_build_params_optional_fields_absence_does_not_raise():
@@ -1123,6 +1134,30 @@ def test_lowering_the_limit_under_a_schedule_entry_is_refused():
     with pytest.raises(cloud.EzhiCloudError, match="1000 W"):
         asyncio.run(api.async_set_high_power(False))
 
+
+def test_daily_schedule_powers_decode_both_shapes():
+    """The daily outputPowerStrategy may be bare strings or {"strategy":[...]}
+    blocks; both decode to the trailing watts, junk is skipped."""
+    assert cloud.daily_schedule_powers(
+        {"outputPowerStrategy": ["07000021000021000"]}) == [1000]
+    assert cloud.daily_schedule_powers(
+        {"outputPowerStrategy": [{"strategy": ["07000021000020050"]}]}) == [50]
+    assert cloud.daily_schedule_powers(
+        {"outputPowerStrategy": ["nonsense", "", None, {"no_strategy": 1}]}) == []
+    assert cloud.daily_schedule_powers({}) == []
+
+
+def test_lowering_the_limit_under_a_daily_schedule_entry_is_refused():
+    """The ceiling guard now covers the daily schedule, not only the weekly one."""
+    session = _mode_session({
+        **CONFIG, "powerLimit": "1200",
+        "outputPowerStrategy": ["07000021000021000"],   # 1000 W daily entry
+    })
+    api = make_api(session)
+
+    with pytest.raises(cloud.EzhiCloudError, match="1000 W"):
+        asyncio.run(api.async_set_high_power(False))
+
     assert [c for c in session.calls_to("systemMode") if c["method"] == "POST"] == []
 
 
@@ -1333,3 +1368,95 @@ def test_dead_refresh_token_without_credentials_does_not_try_to_log_in():
     with pytest.raises(cloud.EzhiCloudAuthError):
         asyncio.run(api.async_get_config())
     assert session.calls_to("loginEncrypt") == []
+
+
+def test_clear_alarm_posts_the_code_without_identifiertype():
+    """clearAlarm is the setParam base form MINUS identifierType/maxPowerFlag
+    (unlike systemMode) -- reconstructed from the app bundle 2026-10-14."""
+    session = FakeSession({
+        "refreshToken": [ok({"access_token": "JWT-1"})],
+        "clearAlarm": [ok({"flag": True})],
+    })
+    api = make_api(session)
+
+    asyncio.run(api.async_clear_alarm("VRP"))
+
+    posts = session.calls_to("clearAlarm")
+    assert len(posts) == 1
+    data = posts[0]["data"]
+    assert data["deviceId"] == "D00000000000"
+    assert data["type"] == "EZHI"
+    assert json.loads(data["params"]) == {"VRP": "1"}
+    assert "identifierType" not in data
+    assert "maxPowerFlag" not in data
+
+
+# --- Stay on (stayOn, inverted) ----------------------------------------------
+
+def test_is_stay_on_reads_the_inverted_field():
+    """"0" is ENABLED -- the vendor app's own reading, and the easy one to flip."""
+    assert cloud.is_stay_on("0") is True
+    assert cloud.is_stay_on(0) is True
+    assert cloud.is_stay_on("1") is False
+    assert cloud.is_stay_on(1.0) is False
+
+
+def test_is_stay_on_does_not_guess():
+    assert cloud.is_stay_on(None) is None
+    assert cloud.is_stay_on("2") is None
+    assert cloud.is_stay_on("") is None
+
+
+def test_stay_on_wire_is_the_inverse_of_the_reader():
+    assert cloud.stay_on_wire(True) == "0"
+    assert cloud.stay_on_wire(False) == "1"
+    for on in (True, False):
+        assert cloud.is_stay_on(cloud.stay_on_wire(on)) is on
+
+
+def test_enabling_stay_on_writes_zero():
+    session = _mode_session({**CONFIG, "socMin": "10", "stayOn": "1"})
+    api = make_api(session)
+
+    asyncio.run(api.async_set_system_mode(stayOn=cloud.stay_on_wire(True)))
+
+    assert _system_mode_params(session)["stayOn"] == "0"
+
+
+def test_enabling_stay_on_below_the_soc_floor_is_refused():
+    """The vendor app refuses this too ("stayOnSocTooLowTip")."""
+    session = _mode_session({**CONFIG, "socMin": "5", "stayOn": "1"})
+    api = make_api(session)
+
+    with pytest.raises(cloud.EzhiCloudError, match="minimum SOC"):
+        asyncio.run(api.async_set_system_mode(stayOn="0"))
+
+    assert [c for c in session.calls_to("systemMode") if c["method"] == "POST"] == []
+
+
+def test_disabling_stay_on_below_the_soc_floor_is_allowed():
+    session = _mode_session({**CONFIG, "socMin": "5", "stayOn": "0"})
+    api = make_api(session)
+
+    asyncio.run(api.async_set_system_mode(stayOn="1"))
+
+    assert _system_mode_params(session)["stayOn"] == "1"
+
+
+def test_a_mode_switch_is_not_blocked_by_a_low_soc_floor_with_stay_on():
+    """The check is for writes that set stayOn. A mode switch leaves it out
+    entirely, so a low socMin with Stay on enabled must not lock mode changes."""
+    session = _mode_session({**CONFIG, "socMin": "5", "stayOn": "0"})
+    api = make_api(session)
+
+    asyncio.run(api.async_set_system_mode(systemMode="4"))
+
+    params = _system_mode_params(session)
+    assert "stayOn" not in params
+    assert params["systemMode"] == "4"
+
+
+def test_stay_on_check_skips_an_unreadable_soc_floor():
+    config = {k: v for k, v in CONFIG.items() if k != "socMin"}
+    params = cloud.build_system_mode_params({**config, "stayOn": "1"}, stayOn="0")
+    assert params["stayOn"] == "0"

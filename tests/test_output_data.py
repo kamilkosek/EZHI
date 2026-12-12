@@ -69,3 +69,36 @@ def test_every_counter_at_zero_is_logged_with_the_raw_reply(caplog):
     debug = [r.getMessage() for r in caplog.records
              if r.levelno == logging.DEBUG and r.name.endswith(".api")]
     assert len(debug) == 1 and "'batCTE': '0'" in debug[0]
+
+
+def _with(**fields):
+    return {"data": {**FULL["data"], **fields}, "batS": "3"}
+
+
+def test_no_battery_data_yet_is_unknown_not_zero():
+    """Right after a reconnect the reply carries 0 for the battery and the
+    temperatures; a state of health of 0 is what gives it away."""
+    _, (before, gap, after) = _read(FULL, _with(
+        batSoc="0", batSoh="0", batTemp="0", devTemp="0"), FULL)
+    assert (gap.batSoc, gap.batSoh, gap.batTemp, gap.devTemp) == (None,) * 4
+    # Only those four: power and counters have rules of their own.
+    assert gap.batP == "-6" and gap.batCTE == "1500.1234" and gap.batS == "3"
+    assert before.batSoc == after.batSoc == "91.0"
+
+
+def test_a_really_empty_battery_still_reads_zero():
+    _, (out,) = _read(_with(batSoc="0", batTemp="0.0", devTemp="0"))
+    assert (out.batSoc, out.batTemp, out.devTemp) == ("0", "0.0", "0")
+
+
+def test_the_device_temperature_is_kept_once_it_is_back():
+    # Measured: devTemp can return up to 30 s before the battery values.
+    _, (out,) = _read(_with(batSoc="0", batSoh="0.0", batTemp="0", devTemp="10.1"))
+    assert out.batSoc is None and out.devTemp == "10.1"
+
+
+def test_a_missing_state_of_health_hides_nothing():
+    reply = _with(batSoc="0")
+    del reply["data"]["batSoh"]
+    _, (out,) = _read(reply)
+    assert out.batSoc == "0" and out.batSoh is None

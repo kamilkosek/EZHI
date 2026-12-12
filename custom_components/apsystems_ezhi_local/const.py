@@ -42,6 +42,9 @@ BLE_LINK = "BLE_LINK"
 # Same idea for the MQTT transport: subscriptions left behind across a reload
 # would resolve replies into a dead object's futures.
 MQTT_TRANSPORT = "MQTT_TRANSPORT"
+# The entry's lifetime energy sensors, for the adjust_lifetime_counter service:
+# it is registered once for the integration and has to find the entity object.
+LIFETIME_SENSORS = "LIFETIME_SENSORS"
 
 # --- which wire the control commands take -----------------------------------
 # The same commands can go through the vendor cloud, straight to the device

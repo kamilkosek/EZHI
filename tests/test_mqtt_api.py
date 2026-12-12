@@ -780,3 +780,28 @@ def test_a_cancelled_poll_propagates_as_cancelled():
             await api.async_poll_all()
 
     asyncio.run(scenario())
+
+
+def test_clear_alarm_sets_the_clearalarm_identifier():
+    """clearAlarm is its own set identifier, params {<code>: "1"} -- verified
+    live 2026-10-15 (the device answered code 200 on the set channel)."""
+    async def scenario():
+        broker = FakeBroker()
+        api = await connected(broker)
+        await api.async_clear_alarm("VRP")
+        topic, body = broker.published[-1]
+        assert topic == p.topic_set(DEVICE_ID)
+        assert body["identifier"] == "clearAlarm"
+        assert body["method"] == "set"
+        assert body["params"] == {"VRP": "1"}
+
+    asyncio.run(scenario())
+
+
+def test_clear_alarm_raises_when_the_device_rejects_it():
+    async def scenario():
+        api = await connected(FakeBroker(code=201))
+        with pytest.raises(EzhiMqttError):
+            await api.async_clear_alarm("VRP")
+
+    asyncio.run(scenario())

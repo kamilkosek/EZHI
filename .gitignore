@@ -7,6 +7,10 @@ __pycache__/
 # ciphertexts either way, with the AES key next to them in ble_protocol.py.
 tests/test_ble_protocol.py
 
+# Local only: whole days of recorded battery power from a real household.
+tests/test_counter_fill_replay.py
+tests/fixtures/replay_*
+
 # local test environment
 .venv/
 auto-research/

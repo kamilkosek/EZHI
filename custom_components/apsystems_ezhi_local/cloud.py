@@ -97,7 +97,9 @@ SYSTEM_MODE_KEYS = ("systemMode", "EPS", "ECO", "userSetPower")
 # outputPowerStrategy and outputPowerStrategyWeekly. Those are lists, and
 # every value here goes through wire_str -- carrying a schedule forward as
 # str(list) would corrupt it.
-SYSTEM_MODE_OPTIONAL_KEYS = ("dischargeProtection", "stayOn", "governmentLevies", "area")
+#
+# stayOn used to be here and was moved to SYSTEM_MODE_SETTABLE_KEYS -- see there.
+SYSTEM_MODE_OPTIONAL_KEYS = ("dischargeProtection", "governmentLevies", "area")
 
 # Accepted in `changes`, but deliberately NOT carried forward on their own.
 #
@@ -115,7 +117,19 @@ SYSTEM_MODE_OPTIONAL_KEYS = ("dischargeProtection", "stayOn", "governmentLevies"
 #
 # singlePhase and thirdLink are topology, not preferences: re-writing them
 # from a poll is pointless and their coupling to the rest is unverified.
-SYSTEM_MODE_SETTABLE_KEYS = ("powerLimit", "singlePhase", "thirdLink", "socMin")
+#
+# stayOn (Stay on, inverted: "0" = enabled) moved here from the carried set
+# because of issue #22, where Stay on turns itself off after mode changes.
+# Carrying it meant every mode switch or SOC edit from Home Assistant put a
+# stayOn write on the wire, so this integration was one of the writers that
+# could reset it -- from a stale or misread value, or on a firmware that
+# treats any stayOn write differently. Not carrying it takes the integration
+# out of that list by construction. Leaving it out is safe for the same reason
+# as powerLimit: the write merges, and the vendor app itself omits stayOn in
+# several modes. Set it only through the Stay On switch.
+SYSTEM_MODE_SETTABLE_KEYS = (
+    "powerLimit", "singlePhase", "thirdLink", "socMin", "stayOn",
+)
 
 # The firmware treats ECO and EPS as mutually exclusive: ECO=1 forces EPS=0
 # (verified 2026-07-31). Both always travel in one write so the pair can never
@@ -125,6 +139,12 @@ ECO_EPS_EXCLUSIVE = True
 # The app's own rule for the deep-discharge floor: "the effective discharge
 # protection threshold must be at least 2% above the configured minimum SOC".
 DISCHARGE_PROTECTION_MARGIN = 2
+
+# The app's rule for "Stay on": it refuses to enable it while the minimum SOC is
+# below 10% (its "stayOnSocTooLowTip"). Enabling it from here under that floor
+# would be a combination the app never produces, with an effect nobody has
+# measured -- the device may well move socMin itself. See _check_stay_on_soc.
+STAY_ON_MIN_SOC = 10
 
 # "High power mode" in the vendor app is nothing but these two values of
 # powerLimit -- currentPower is only ever assigned minPower or maxPower, never
@@ -139,52 +159,78 @@ STANDARD_POWER_LIMIT = 800
 HIGH_POWER_LIMIT = 1200
 
 
+def _trailing_power(text: Any) -> int | None:
+    """The watt value at the tail of a schedule entry, or None if it doesn't fit.
+
+    Format decoded from the app's own strategy handling: HHMMSS start, HHMMSS
+    end, one mode digit, then four digits of watts -- "07000021000020050" is
+    07:00:00-21:00:00, mode 2, 50 W. Only the trailing power is needed, so
+    nothing else is parsed and a string that does not fit is skipped rather than
+    guessed at.
+    """
+    s = str(text)
+    return int(s[-4:]) if len(s) >= 4 and s[-4:].isdigit() else None
+
+
 def weekly_schedule_powers(config: dict) -> list[int]:
     """The watt values encoded in the weekly output schedule.
 
-    Format decoded from the app's own strategy handling: HHMMSS start, HHMMSS
-    end, one mode digit, then four digits of watts --
-    "07000021000020050" is 07:00:00-21:00:00, mode 2, 50 W. Only the trailing
-    power is needed here, so nothing else is parsed and a string that does not
-    fit the shape is skipped rather than guessed at.
+    The weekly schedule is a list of {"strategy": [str, ...], "weekly": [...]}
+    blocks; the daily outputPowerStrategy is handled by daily_schedule_powers.
     """
     powers = []
-    # Only the weekly schedule. The daily outputPowerStrategy is deliberately
-    # not parsed here: its entries were empty on every config seen, so the watt
-    # encoding is unverified, and guessing at it would either miss entries or
-    # invent them. A daily entry above a newly lowered ceiling would therefore
-    # slip past _check_power_limit_vs_schedule -- worth a capture before anyone
-    # relies on that guard being exhaustive.
     for block in config.get("outputPowerStrategyWeekly") or []:
         if not isinstance(block, dict):
             continue
         for entry in block.get("strategy") or []:
-            text = str(entry)
-            if len(text) >= 4 and text[-4:].isdigit():
-                powers.append(int(text[-4:]))
+            if (p := _trailing_power(entry)) is not None:
+                powers.append(p)
+    return powers
+
+
+def daily_schedule_powers(config: dict) -> list[int]:
+    """The watt values encoded in the daily outputPowerStrategy.
+
+    Same trailing-power encoding as the weekly schedule -- the app builds each
+    daily entry as start("HHMM")+"00"+stop("HHMM")+"00"+type+power and sets
+    isOPStrategy:"1" (rebuilt from the app bundle 2026-10-14). Its entries were
+    empty on every captured config, so the exact container shape is unproven and
+    handled defensively: an entry may be a bare encoded string or, like the
+    weekly one, a {"strategy": [...]} block -- anything fitting neither is
+    skipped rather than guessed at. This closes the gap the guard below used to
+    have: a daily entry above a newly lowered ceiling no longer slips past it.
+    """
+    powers = []
+    for entry in config.get("outputPowerStrategy") or []:
+        strategies = entry.get("strategy") if isinstance(entry, dict) else [entry]
+        for s in strategies or []:
+            if (p := _trailing_power(s)) is not None:
+                powers.append(p)
     return powers
 
 
 def _check_power_limit_vs_schedule(config: dict, changes: dict) -> None:
     """Refuse a power limit that would leave schedule entries above the ceiling.
 
-    The vendor app handles this by silently rewriting every schedule entry
-    above the new limit down to it. This refuses instead. Two reasons: a
-    schedule the user built is not ours to rewrite as a side effect of a
-    different setting, and we have never written an outputPowerStrategyWeekly
-    to this cloud -- doing it for the first time inside an unrelated call, on
-    a format decoded by inspection, is how schedules get corrupted.
+    Covers both the weekly and the daily output schedule. The vendor app handles
+    this by silently rewriting every schedule entry above the new limit down to
+    it. This refuses instead. Two reasons: a schedule the user built is not ours
+    to rewrite as a side effect of a different setting, and we have never written
+    an output schedule to this cloud -- doing it for the first time inside an
+    unrelated call, on a format decoded by inspection, is how schedules get
+    corrupted.
     """
     if "powerLimit" not in changes:
         return
     limit = _as_int(changes["powerLimit"])
     if limit is None:
         return
-    over = sorted({p for p in weekly_schedule_powers(config) if p > limit})
+    powers = weekly_schedule_powers(config) + daily_schedule_powers(config)
+    over = sorted({p for p in powers if p > limit})
     if over:
         raise EzhiCloudError(
-            f"refusing to set the power limit to {limit} W: the weekly output "
-            f"schedule still has entries at {', '.join(f'{p} W' for p in over)}. "
+            f"refusing to set the power limit to {limit} W: the output schedule "
+            f"still has entries at {', '.join(f'{p} W' for p in over)}. "
             "Lower those in the APsystems app first -- this integration will not "
             "rewrite a schedule as a side effect of a power-limit change"
         )
@@ -315,6 +361,58 @@ def is_running(on_off_value: Any) -> bool | None:
     return None
 
 
+def is_stay_on(stay_on_value: Any) -> bool | None:
+    """Read the inverted stayOn field: "0" means Stay on is ENABLED.
+
+    Same inversion as onOff, and just as easy to get backwards. Taken from the
+    vendor app, which both reads and writes it that way:
+    `stayOnSwitch = (stayOn ?? "1") == "0"` on load and
+    `stayOn: stayOnSwitch ? "0" : "1"` on save. The raw value is also visible
+    as the `stayOn` attribute of the Control Transport sensor, where "0" looks
+    like "off" and is not.
+
+    None for a missing or unmapped value, for the reason is_running gives.
+    """
+    if stay_on_value is None:
+        return None
+    wire = wire_str(stay_on_value)
+    if wire == "0":
+        return True
+    if wire == "1":
+        return False
+    return None
+
+
+def stay_on_wire(on: bool) -> str:
+    """The stayOn value to write: "0" enables Stay on, "1" disables it."""
+    return "0" if on else "1"
+
+
+def _check_stay_on_soc(config: dict, changes: dict) -> None:
+    """Refuse to enable Stay on while the minimum SOC is below STAY_ON_MIN_SOC.
+
+    Mirrors the vendor app, which shows "stayOnSocTooLowTip" and keeps the
+    switch off in that case. Only turning it ON is checked, and only when this
+    write sets stayOn itself: switching it off is never blocked, and a write that
+    does not set stayOn (it is no longer carried forward) is not affected.
+
+    socMin comes from the same write if it moves, else from the config that was
+    just re-read. A socMin that is missing or not a number skips the check
+    rather than guessing -- the device has the final word either way.
+    """
+    if "stayOn" not in changes or is_stay_on(changes["stayOn"]) is not True:
+        return
+    soc_min = _as_int(changes.get("socMin", config.get("socMin")))
+    if soc_min is None:
+        return
+    if soc_min < STAY_ON_MIN_SOC:
+        raise EzhiCloudError(
+            f"Stay on needs a minimum SOC of at least {STAY_ON_MIN_SOC}% "
+            f"(currently {soc_min}%) -- raise the minimum SOC first, as the "
+            "vendor app requires"
+        )
+
+
 # --- the control coordinator's poll cycle -----------------------------------
 # Home Assistant's coordinator class lives in __init__.py and cannot be
 # imported by the tests (they run without homeassistant installed), so the
@@ -427,7 +525,7 @@ def build_system_mode_params(config: dict, **changes: Any) -> dict[str, str]:
     hardware. Also raises on an unknown field name in `changes`, e.g. a typo,
     which would otherwise sail through as a silent no-op.
 
-    The four SYSTEM_MODE_OPTIONAL_KEYS travel along too when the config has
+    The SYSTEM_MODE_OPTIONAL_KEYS travel along too when the config has
     them, but their absence is never an error: see the module comment above
     SYSTEM_MODE_KEYS for why both required-and-strict and optional-and-best-
     effort are correct for the same unresolved merge-vs-replace question.
@@ -437,6 +535,10 @@ def build_system_mode_params(config: dict, **changes: Any) -> dict[str, str]:
     unknown = set(changes) - known_fields
     if unknown:
         raise EzhiCloudError(f"unknown systemMode field(s) {sorted(unknown)}")
+    # Here rather than beside _check_discharge_protection in each transport:
+    # every transport builds its payload through this function from a freshly
+    # re-read config, so this is the one place all three pass through.
+    _check_stay_on_soc(config, changes)
 
     params = {
         key: wire_str(config[key])
@@ -1001,6 +1103,42 @@ class EzhiCloudApi:
             raise EzhiCloudError(
                 f"the inverter rejected socLimit {soc_min}..{soc_max}: {data}"
             )
+
+    async def async_clear_alarm(self, code: str) -> None:
+        """Acknowledge one pending alarm by its getAlarm field name (e.g. "VRP").
+
+        The vendor app's clearAlarmInfo: POST remote/ezInverter/clearAlarm with
+        params {<alarmParam>: "1"}. alarmParam is the per-alarm key the app
+        reads from data.alarmList[]; the getAlarm/si field name is used as that
+        key -- the same token the alarm entities and the local si read use.
+        Reconstructed from the app bundle 2026-10-14; the reconstructed success
+        is {code: 0, data: {flag: true}}. _call raises on any non-zero body
+        code, which is the reject signal -- and, as everywhere on this hardware,
+        a code-0 reply says the device parsed the command, not that an alarm was
+        actually latched and then cleared.
+
+        The envelope is the setParam base form {deviceId, type, params}, here
+        deliberately WITHOUT the identifierType/maxPowerFlag that systemMode
+        carries. Flag-checked like its remote/ezInverter siblings
+        (async_set_system_mode, async_set_soc_limit), NOT like async_set_remote:
+        that one skips the flag because its own endpoint (remote/common/
+        setRemote) was live-measured answering code 0 with flag 0 on success,
+        which is not this endpoint. The reconstructed clearAlarm success is
+        {code: 0, data: {flag: true}}, so a code-0 reply with a false flag is a
+        reject and must raise.
+        """
+        data = await self._call(
+            "POST",
+            "remote/ezInverter/clearAlarm",
+            data={
+                "deviceId": self._device_id,
+                "type": "EZHI",
+                "language": self._language,
+                "params": json.dumps({code: "1"}),
+            },
+        )
+        if not _is_truthy(data.get("flag")):
+            raise EzhiCloudError(f"the inverter rejected clearAlarm {code!r}: {data}")
 
     async def async_set_remote(self, identifier: str, params: dict) -> dict:
         """The vendor's generic control channel, POST remote/common/setRemote.

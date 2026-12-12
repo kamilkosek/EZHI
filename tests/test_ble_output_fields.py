@@ -21,18 +21,19 @@ from ezhi_component.ble_api import (
 
 # Two real MQTT outputData frames from 2026-08-12 (docs/ezhi-truth-series.jsonl),
 # with what the JSON of the same reply said.
+# The device serial in them is blanked and the checksum recomputed for it.
 # 19:50:59, charging: JSON batC 18.9 / ofgC 0.3, frame 18.90 / 0.26.
 FRAME_CHARGING = (
-    "fbfb582a01d0200000057705000000ffff00000000000000000000000000000060000043015d019e"
+    "fbfb582a01d0000000000005000000ffff00000000000000000000000000000060000043015d019e"
     "f8dcffd0ff1a00ebf70302d396000006b0380104bf170101000101010500d6fc3500220036fcfc03"
-    "f10e0105fc04fc04fc00002371fefe"
+    "f10e0105fc04fc04fc000099affefe"
 )
 # 19:57:22, resting: JSON batC -0.4 / ofgC 0.2, frame -0.37 / 0.20 -- the case the
 # finer resolution exists for.
 FRAME_RESTING = (
-    "fbfb582a01d0200000057705000000ffff0000000000000000000000000000006000004d015f0125"
+    "fbfb582a01d0000000000005000000ffff0000000000000000000000000000006000004d015f0125"
     "00f2ffd3ff1400701d0402d3960000abdb3b01fbc7170101000103010500d6fc3500220013000000"
-    "340f01ffff0000000000006ccefefe"
+    "340f01ffff000000000000d610fefe"
 )
 
 # The 2026-08-08 sample, reduced to the fields that become sensors. pv strings

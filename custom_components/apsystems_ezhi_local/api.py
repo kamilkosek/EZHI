@@ -176,10 +176,19 @@ class APsystemsEZHI:
         if not missing and all(_is_zero(data[key]) for key in LIFETIME_KEYS):
             _LOGGER.debug("getOutputData with every lifetime counter at 0: %s",
                           response)
+        values = {key: data.get(key) for key in OUTPUT_KEYS}
+        # For a moment after a reconnect (1-30 s measured) the device answers
+        # 0 for everything it has not read from the battery yet. A state of
+        # health of 0 tells that apart from a battery that really is empty.
+        if _is_zero(values["batSoh"]):
+            values.update(batSoc=None, batSoh=None, batTemp=None)
+            # Can be back before the battery values are: keep a real reading.
+            if _is_zero(values["devTemp"]):
+                values["devTemp"] = None
         return ReturnOutputData(
             # batS is on root level, not inside data!
             batS=response.get("batS"),
-            **{key: data.get(key) for key in OUTPUT_KEYS},
+            **values,
         )
 
     async def get_alarm(self) -> ReturnAlarmData:

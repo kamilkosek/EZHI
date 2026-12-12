@@ -74,5 +74,21 @@
         "local_mqtt": "Lokaler MQTT-Broker (Gerät muss darauf umgeleitet sein; ein bridgender Broker hält die Hersteller-App am Leben — siehe Doku)"
       }
     }
+  },
+  "services": {
+    "adjust_lifetime_counter": {
+      "name": "Lebenszeitzähler korrigieren",
+      "description": "Einmalige Korrektur der gesamten Lade- oder Entladeenergie des Akkus, für Energie, die der Wechselrichter nicht gezählt hat. Nur der Zustand der Entität ändert sich; die Langzeitstatistik bucht den Sprung in der laufenden Stunde. Höchstens ±100 kWh je Aufruf.",
+      "fields": {
+        "entity_id": {
+          "name": "Zähler",
+          "description": "Gesamte Lade- oder Entladeenergie des Akkus dieser Integration."
+        },
+        "delta_kwh": {
+          "name": "Korrektur",
+          "description": "kWh, die addiert werden; negativ zieht ab."
+        }
+      }
+    }
   }
 }
